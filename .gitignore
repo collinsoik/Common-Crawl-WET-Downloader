@@ -1,0 +1,6 @@
+progress.json
+download.log
+screen.log
+*.wet.gz
+__pycache__/
+.claude/
