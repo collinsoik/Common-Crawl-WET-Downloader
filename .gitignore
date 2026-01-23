@@ -1,6 +1,9 @@
 progress.json
 download.log
 screen.log
+index_build.log
 *.wet.gz
+*.db
+*.db-journal
 __pycache__/
 .claude/
