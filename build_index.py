@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-Build SQLite index of all WET record metadata.
+Build DuckDB index of all WET record metadata.
 Stores offsets so we can seek directly to records later.
+
+Optimized for high parallelism on systems with many cores.
 """
 
-import sqlite3
+import duckdb
 import os
 import sys
 import gzip
@@ -18,43 +20,53 @@ import argparse
 from parse_wet import parse_wet_file, WETRecord
 
 
-DB_PATH = '/root/Common_Crawl/wet_index.db'
+DB_PATH = '/root/Common_Crawl/wet_index.duckdb'
 WET_DIR = '/mnt/dev/common-crawl/CC-MAIN-2025-51/wet/'
 
 
 def init_database(db_path: str):
-    """Initialize the SQLite database with schema."""
-    conn = sqlite3.connect(db_path)
-    c = conn.cursor()
+    """Initialize the DuckDB database with schema."""
+    conn = duckdb.connect(db_path)
+
+    # Configure DuckDB for bulk loading
+    conn.execute("SET threads TO 4")  # DuckDB internal threads for inserts
+    conn.execute("SET memory_limit = '8GB'")
+
+    # Create sequence for ID generation (must be before table)
+    conn.execute('''
+        CREATE SEQUENCE IF NOT EXISTS records_id_seq
+    ''')
 
     # Create main records table
-    c.execute('''
+    conn.execute('''
         CREATE TABLE IF NOT EXISTS records (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            url TEXT NOT NULL,
-            language TEXT,
-            date TEXT,
-            file_name TEXT NOT NULL,
-            record_offset INTEGER NOT NULL,
-            content_length INTEGER NOT NULL
+            id INTEGER PRIMARY KEY DEFAULT nextval('records_id_seq'),
+            url VARCHAR NOT NULL,
+            language VARCHAR,
+            date VARCHAR,
+            file_name VARCHAR NOT NULL,
+            record_offset BIGINT NOT NULL,
+            content_length BIGINT NOT NULL
         )
     ''')
 
     # Create indices for fast querying
-    c.execute('CREATE INDEX IF NOT EXISTS idx_language ON records(language)')
-    c.execute('CREATE INDEX IF NOT EXISTS idx_file_name ON records(file_name)')
-    c.execute('CREATE INDEX IF NOT EXISTS idx_content_length ON records(content_length)')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_language ON records(language)')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_file_name ON records(file_name)')
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_content_length ON records(content_length)')
 
     # Create progress tracking table
-    c.execute('''
+    conn.execute('''
         CREATE TABLE IF NOT EXISTS indexed_files (
-            file_name TEXT PRIMARY KEY,
+            file_name VARCHAR PRIMARY KEY,
             record_count INTEGER,
-            indexed_at TEXT DEFAULT CURRENT_TIMESTAMP
+            indexed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     ''')
 
-    conn.commit()
+    # Ensure unique index exists for ON CONFLICT
+    conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_indexed_files_filename ON indexed_files(file_name)')
+
     return conn
 
 
@@ -90,9 +102,8 @@ def index_single_file(filepath: str) -> Tuple[List[Tuple], str]:
     return records, error_msg
 
 
-def process_file_wrapper(args: Tuple[str, int, int]) -> Tuple[str, List[Tuple], float, str]:
-    """Wrapper for multiprocessing that returns file name, records, processing time, and error."""
-    filepath, file_num, total_files = args
+def process_file_wrapper(filepath: str) -> Tuple[str, List[Tuple], float, str]:
+    """Wrapper for parallel processing that returns file name, records, processing time, and error."""
     start_time = time.time()
     records, error = index_single_file(filepath)
     elapsed = time.time() - start_time
@@ -109,10 +120,9 @@ def get_files_to_process(wet_dir: str, db_path: str) -> List[str]:
 
     # Check which files are already indexed
     if os.path.exists(db_path):
-        conn = sqlite3.connect(db_path)
-        c = conn.cursor()
-        c.execute('SELECT file_name FROM indexed_files')
-        indexed = {row[0] for row in c.fetchall()}
+        conn = duckdb.connect(db_path, read_only=True)
+        result = conn.execute('SELECT file_name FROM indexed_files').fetchall()
+        indexed = {row[0] for row in result}
         conn.close()
 
         files_to_process = [f for f in all_files if os.path.basename(f) not in indexed]
@@ -122,14 +132,14 @@ def get_files_to_process(wet_dir: str, db_path: str) -> List[str]:
     return files_to_process
 
 
-def build_index(wet_dir: str, db_path: str, max_workers: int = 8, limit: int = None):
+def build_index(wet_dir: str, db_path: str, max_workers: int = 16, limit: int = None):
     """
     Build the metadata index from all WET files.
 
     Args:
         wet_dir: Directory containing WET files
-        db_path: Path to SQLite database
-        max_workers: Number of parallel workers
+        db_path: Path to DuckDB database
+        max_workers: Number of parallel workers (default: 16 for I/O bound work)
         limit: Optional limit on number of files to process (for testing)
     """
     files_to_process = get_files_to_process(wet_dir, db_path)
@@ -142,79 +152,77 @@ def build_index(wet_dir: str, db_path: str, max_workers: int = 8, limit: int = N
         return
 
     total_files = len(files_to_process)
-    print(f"Files to process: {total_files}")
+    print(f"Files to process: {total_files}", flush=True)
+    print(f"Using {max_workers} parallel workers", flush=True)
 
     # Initialize database
     conn = init_database(db_path)
 
-    # Create work items with progress info
-    work_items = [
-        (filepath, i + 1, total_files)
-        for i, filepath in enumerate(files_to_process)
-    ]
-
-    # Process files in parallel
+    # Stats tracking
     total_records = 0
+    completed = 0
+    error_count = 0
     start_time = time.time()
 
+    # Use ProcessPoolExecutor for CPU-intensive gzip decompression
     with ProcessPoolExecutor(max_workers=max_workers) as executor:
         # Submit all tasks
-        future_to_file = {
-            executor.submit(process_file_wrapper, item): item[0]
-            for item in work_items
-        }
+        futures = {executor.submit(process_file_wrapper, f): f for f in files_to_process}
 
-        completed = 0
-        error_count = 0
-        for future in as_completed(future_to_file):
-            filepath = future_to_file[future]
+        for future in as_completed(futures):
+            filepath = futures[future]
             try:
                 file_name, records, elapsed, error = future.result()
                 completed += 1
 
                 if error:
                     error_count += 1
-                    print(f"[{completed}/{total_files}] {file_name}: ERROR - {error}", file=sys.stderr)
+                    print(f"\n[{completed}/{total_files}] {file_name}: ERROR - {error}", file=sys.stderr)
                     continue
 
                 if not records:
-                    # Mark file as indexed even if empty (skip on next run)
-                    c = conn.cursor()
-                    c.execute('''
-                        INSERT OR REPLACE INTO indexed_files (file_name, record_count)
+                    conn.execute('''
+                        INSERT INTO indexed_files (file_name, record_count)
                         VALUES (?, ?)
-                    ''', (file_name, 0))
-                    conn.commit()
+                        ON CONFLICT (file_name) DO UPDATE SET record_count = EXCLUDED.record_count
+                    ''', [file_name, 0])
                     continue
 
-                # Insert records into database
-                c = conn.cursor()
-                c.executemany('''
+                # Insert records in batch
+                conn.executemany('''
                     INSERT INTO records (url, language, date, file_name, record_offset, content_length)
                     VALUES (?, ?, ?, ?, ?, ?)
                 ''', records)
 
                 # Mark file as indexed
-                c.execute('''
-                    INSERT OR REPLACE INTO indexed_files (file_name, record_count)
+                conn.execute('''
+                    INSERT INTO indexed_files (file_name, record_count)
                     VALUES (?, ?)
-                ''', (file_name, len(records)))
-
-                conn.commit()
+                    ON CONFLICT (file_name) DO UPDATE SET record_count = EXCLUDED.record_count
+                ''', [file_name, len(records)])
 
                 total_records += len(records)
-                avg_time = (time.time() - start_time) / completed
-                eta = avg_time * (total_files - completed)
 
-                print(f"[{completed}/{total_files}] {file_name}: {len(records):,} records "
-                      f"({elapsed:.1f}s) - ETA: {eta/60:.1f}m")
+                # Progress report
+                elapsed_total = time.time() - start_time
+                records_per_sec = total_records / elapsed_total if elapsed_total > 0 else 0
+                files_per_min = (completed / elapsed_total) * 60 if elapsed_total > 0 else 0
+                eta = (total_files - completed) / (completed / elapsed_total) if completed > 0 else 0
+
+                print(f"[{completed}/{total_files}] {file_name}: {len(records):,} recs | "
+                      f"Total: {total_records:,} ({records_per_sec:,.0f}/s) - ETA: {eta/60:.1f}m",
+                      flush=True)
 
             except Exception as e:
                 error_count += 1
-                print(f"Error with {filepath}: {e}", file=sys.stderr)
+                print(f"\nError processing {filepath}: {e}", file=sys.stderr, flush=True)
 
     elapsed_total = time.time() - start_time
-    print(f"\nComplete! Indexed {total_records:,} records in {elapsed_total/60:.1f} minutes")
+
+    print(f"\nComplete! Indexed {total_records:,} records from {completed - error_count:,} files "
+          f"in {elapsed_total/60:.1f} minutes")
+    print(f"Average: {total_records/elapsed_total:,.0f} records/sec, "
+          f"{(completed - error_count)/elapsed_total*60:.1f} files/min")
     if error_count > 0:
         print(f"Errors encountered: {error_count} files")
 
@@ -227,42 +235,39 @@ def show_stats(db_path: str):
         print("Index database not found. Run build_index first.")
         return
 
-    conn = sqlite3.connect(db_path)
-    c = conn.cursor()
+    conn = duckdb.connect(db_path, read_only=True)
 
     # Total records
-    c.execute('SELECT COUNT(*) FROM records')
-    total = c.fetchone()[0]
+    total = conn.execute('SELECT COUNT(*) FROM records').fetchone()[0]
     print(f"\nTotal records: {total:,}")
 
     # Files indexed
-    c.execute('SELECT COUNT(*) FROM indexed_files')
-    files = c.fetchone()[0]
+    files = conn.execute('SELECT COUNT(*) FROM indexed_files').fetchone()[0]
     print(f"Files indexed: {files:,}")
 
     # Language distribution
     print("\nTop 20 languages:")
-    c.execute('''
+    results = conn.execute('''
         SELECT language, COUNT(*) as cnt
         FROM records
         GROUP BY language
         ORDER BY cnt DESC
         LIMIT 20
-    ''')
-    for lang, count in c.fetchall():
+    ''').fetchall()
+    for lang, count in results:
         pct = 100.0 * count / total if total else 0
         print(f"  {lang or 'unknown':20s}: {count:>12,} ({pct:5.2f}%)")
 
     # Date distribution
     print("\nRecords by date:")
-    c.execute('''
-        SELECT substr(date, 1, 10) as day, COUNT(*) as cnt
+    results = conn.execute('''
+        SELECT date[:10] as day, COUNT(*) as cnt
         FROM records
         GROUP BY day
         ORDER BY day
         LIMIT 10
-    ''')
-    for day, count in c.fetchall():
+    ''').fetchall()
+    for day, count in results:
         print(f"  {day}: {count:,}")
 
     conn.close()
@@ -270,8 +275,8 @@ def show_stats(db_path: str):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Build WET metadata index')
-    parser.add_argument('--workers', '-w', type=int, default=8,
-                        help='Number of parallel workers (default: 8)')
+    parser.add_argument('--workers', '-w', type=int, default=16,
+                        help='Number of parallel workers (default: 16)')
     parser.add_argument('--limit', '-l', type=int,
                         help='Limit number of files to process (for testing)')
     parser.add_argument('--stats', '-s', action='store_true',

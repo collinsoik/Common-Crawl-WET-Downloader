@@ -4,7 +4,7 @@ Search interface for Common Crawl WET data.
 Uses the metadata index to filter by language, then searches content.
 """
 
-import sqlite3
+import duckdb
 import os
 import re
 import gzip
@@ -16,7 +16,7 @@ import argparse
 from parse_wet import parse_wet_file, WETRecord
 
 
-DB_PATH = '/root/Common_Crawl/wet_index.db'
+DB_PATH = '/root/Common_Crawl/wet_index.duckdb'
 WET_DIR = '/mnt/dev/common-crawl/CC-MAIN-2025-51/wet/'
 
 
@@ -47,25 +47,23 @@ def get_records_by_language(
     Returns:
         List of (url, language, date, file_name, record_offset, content_length) tuples
     """
-    conn = sqlite3.connect(db_path)
-    c = conn.cursor()
+    conn = duckdb.connect(db_path, read_only=True)
 
+    params = []
     if '%' in language:
         # Pattern matching
         query = 'SELECT url, language, date, file_name, record_offset, content_length FROM records WHERE language LIKE ?'
+        params = [language]
     else:
         # Exact match or contains
         query = 'SELECT url, language, date, file_name, record_offset, content_length FROM records WHERE language = ? OR language LIKE ?'
+        params = [language, f'{language},%']
 
     if limit:
-        query += f' LIMIT {limit}'
+        query += ' LIMIT ?'
+        params.append(limit)
 
-    if '%' in language:
-        c.execute(query, (language,))
-    else:
-        c.execute(query, (language, f'{language},%'))
-
-    results = c.fetchall()
+    results = conn.execute(query, params).fetchall()
     conn.close()
     return results
 
@@ -167,22 +165,21 @@ def search_indexed(
 
     This is more efficient as it only scans files that have matching records.
     """
-    conn = sqlite3.connect(db_path)
-    c = conn.cursor()
+    conn = duckdb.connect(db_path, read_only=True)
 
     # Find files that have records in the target language
     if '%' in language:
-        c.execute('''
+        results = conn.execute('''
             SELECT DISTINCT file_name FROM records
             WHERE language LIKE ?
-        ''', (language,))
+        ''', [language]).fetchall()
     else:
-        c.execute('''
+        results = conn.execute('''
             SELECT DISTINCT file_name FROM records
             WHERE language = ? OR language LIKE ?
-        ''', (language, f'{language},%'))
+        ''', [language, f'{language},%']).fetchall()
 
-    files = [os.path.join(wet_dir, row[0]) for row in c.fetchall()]
+    files = [os.path.join(wet_dir, row[0]) for row in results]
     conn.close()
 
     print(f"Searching {len(files)} files containing {language} content...")
@@ -305,14 +302,13 @@ def interactive_mode(db_path: str, wet_dir: str):
             break
 
         elif command == 'langs':
-            conn = sqlite3.connect(db_path)
-            c = conn.cursor()
-            c.execute('''
+            conn = duckdb.connect(db_path, read_only=True)
+            results = conn.execute('''
                 SELECT language, COUNT(*) as cnt FROM records
                 GROUP BY language ORDER BY cnt DESC LIMIT 30
-            ''')
+            ''').fetchall()
             print("\nTop 30 languages:")
-            for lang, count in c.fetchall():
+            for lang, count in results:
                 print(f"  {lang or 'unknown':20s}: {count:>10,}")
             conn.close()
 

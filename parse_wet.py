@@ -32,20 +32,22 @@ def parse_wet_file(filepath: str, include_content: bool = True) -> Iterator[WETR
     Yields:
         WETRecord objects
     """
+    record_num = 0  # Use record number instead of byte offset (gzip tell() is unreliable)
     with gzip.open(filepath, 'rt', encoding='utf-8', errors='replace') as f:
         while True:
-            record = _parse_next_record(f, include_content)
+            record = _parse_next_record(f, include_content, record_num)
             if record is None:
                 break
             # Skip warcinfo records, only yield conversion records
             if record.url:
                 yield record
+                record_num += 1
 
 
-def _parse_next_record(f, include_content: bool) -> Optional[WETRecord]:
+def _parse_next_record(f, include_content: bool, record_num: int = 0) -> Optional[WETRecord]:
     """Parse the next WARC record from the file."""
-    # Track position for record offset
-    record_offset = f.tell() if hasattr(f, 'tell') else 0
+    # Use record number as offset (gzip tell() is unreliable for large files)
+    record_offset = record_num
 
     # Find start of record
     line = f.readline()
@@ -54,7 +56,6 @@ def _parse_next_record(f, include_content: bool) -> Optional[WETRecord]:
 
     # Skip blank lines between records
     while line and line.strip() == '':
-        record_offset = f.tell() if hasattr(f, 'tell') else 0
         line = f.readline()
 
     if not line:
@@ -83,7 +84,12 @@ def _parse_next_record(f, include_content: bool) -> Optional[WETRecord]:
     url = headers.get('WARC-Target-URI', '')
     date = headers.get('WARC-Date', '')
     language = headers.get('WARC-Identified-Content-Language')
-    content_length = int(headers.get('Content-Length', 0))
+
+    # Parse content_length safely, capping at reasonable max (1GB)
+    try:
+        content_length = min(int(headers.get('Content-Length', 0)), 1_000_000_000)
+    except (ValueError, TypeError):
+        content_length = 0
 
     # Read content
     content = ''
