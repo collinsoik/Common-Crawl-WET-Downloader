@@ -110,6 +110,31 @@ def process_file_wrapper(filepath: str) -> Tuple[str, List[Tuple], float, str]:
     return os.path.basename(filepath), records, elapsed, error
 
 
+def batch_insert_records(conn, records: List[Tuple], batch_size: int = 5000):
+    """
+    Insert records using batch VALUES statements instead of executemany.
+    This is ~30x faster than executemany for DuckDB.
+    """
+    def escape_sql(val):
+        """Escape a value for SQL insertion."""
+        if val is None:
+            return 'NULL'
+        val = str(val).replace("'", "''")  # Escape single quotes
+        return f"'{val}'"
+
+    for i in range(0, len(records), batch_size):
+        batch = records[i:i+batch_size]
+        values = []
+        for r in batch:
+            # r = (url, language, date, file_name, record_offset, content_length)
+            values.append(f"({escape_sql(r[0])},{escape_sql(r[1])},{escape_sql(r[2])},{escape_sql(r[3])},{r[4]},{r[5]})")
+
+        conn.execute(f'''
+            INSERT INTO records (url, language, date, file_name, record_offset, content_length)
+            VALUES {','.join(values)}
+        ''')
+
+
 def get_files_to_process(wet_dir: str, db_path: str) -> List[str]:
     """Get list of files that haven't been indexed yet."""
     all_files = sorted([
@@ -165,57 +190,61 @@ def build_index(wet_dir: str, db_path: str, max_workers: int = 16, limit: int = 
     start_time = time.time()
 
     # Use ProcessPoolExecutor for CPU-intensive gzip decompression
+    # Process in chunks to avoid memory accumulation
+    chunk_size = max_workers * 4  # Process 4x workers at a time
+
     with ProcessPoolExecutor(max_workers=max_workers) as executor:
-        # Submit all tasks
-        futures = {executor.submit(process_file_wrapper, f): f for f in files_to_process}
+        for chunk_start in range(0, len(files_to_process), chunk_size):
+            chunk = files_to_process[chunk_start:chunk_start + chunk_size]
+            futures = {executor.submit(process_file_wrapper, f): f for f in chunk}
 
-        for future in as_completed(futures):
-            filepath = futures[future]
-            try:
-                file_name, records, elapsed, error = future.result()
-                completed += 1
+            for future in as_completed(futures):
+                filepath = futures[future]
+                try:
+                    file_name, records, elapsed, error = future.result()
+                    completed += 1
 
-                if error:
-                    error_count += 1
-                    print(f"\n[{completed}/{total_files}] {file_name}: ERROR - {error}", file=sys.stderr)
-                    continue
+                    if error:
+                        error_count += 1
+                        print(f"\n[{completed}/{total_files}] {file_name}: ERROR - {error}", file=sys.stderr)
+                        continue
 
-                if not records:
+                    if not records:
+                        conn.execute('''
+                            INSERT INTO indexed_files (file_name, record_count)
+                            VALUES (?, ?)
+                            ON CONFLICT (file_name) DO UPDATE SET record_count = EXCLUDED.record_count
+                        ''', [file_name, 0])
+                        continue
+
+                    # Insert records in batch (using fast VALUES insert)
+                    batch_insert_records(conn, records)
+
+                    # Mark file as indexed
                     conn.execute('''
                         INSERT INTO indexed_files (file_name, record_count)
                         VALUES (?, ?)
                         ON CONFLICT (file_name) DO UPDATE SET record_count = EXCLUDED.record_count
-                    ''', [file_name, 0])
-                    continue
+                    ''', [file_name, len(records)])
 
-                # Insert records in batch
-                conn.executemany('''
-                    INSERT INTO records (url, language, date, file_name, record_offset, content_length)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                ''', records)
+                    total_records += len(records)
 
-                # Mark file as indexed
-                conn.execute('''
-                    INSERT INTO indexed_files (file_name, record_count)
-                    VALUES (?, ?)
-                    ON CONFLICT (file_name) DO UPDATE SET record_count = EXCLUDED.record_count
-                ''', [file_name, len(records)])
+                    # Progress report
+                    elapsed_total = time.time() - start_time
+                    records_per_sec = total_records / elapsed_total if elapsed_total > 0 else 0
+                    files_per_min = (completed / elapsed_total) * 60 if elapsed_total > 0 else 0
+                    eta = (total_files - completed) / (completed / elapsed_total) if completed > 0 else 0
 
-                total_records += len(records)
+                    print(f"[{completed}/{total_files}] {file_name}: {len(records):,} recs | "
+                          f"Total: {total_records:,} ({records_per_sec:,.0f}/s) - ETA: {eta/60:.1f}m",
+                          flush=True)
 
-                # Progress report
-                elapsed_total = time.time() - start_time
-                records_per_sec = total_records / elapsed_total if elapsed_total > 0 else 0
-                files_per_min = (completed / elapsed_total) * 60 if elapsed_total > 0 else 0
-                eta = (total_files - completed) / (completed / elapsed_total) if completed > 0 else 0
+                except Exception as e:
+                    error_count += 1
+                    print(f"\nError processing {filepath}: {e}", file=sys.stderr, flush=True)
 
-                print(f"[{completed}/{total_files}] {file_name}: {len(records):,} recs | "
-                      f"Total: {total_records:,} ({records_per_sec:,.0f}/s) - ETA: {eta/60:.1f}m",
-                      flush=True)
-
-            except Exception as e:
-                error_count += 1
-                print(f"\nError processing {filepath}: {e}", file=sys.stderr, flush=True)
+            # Checkpoint after each chunk to free memory
+            conn.execute("CHECKPOINT")
 
     elapsed_total = time.time() - start_time
 
@@ -283,11 +312,13 @@ if __name__ == '__main__':
                         help='Show index statistics')
     parser.add_argument('--db', type=str, default=DB_PATH,
                         help=f'Database path (default: {DB_PATH})')
+    parser.add_argument('--input-dir', '-i', type=str, default=WET_DIR,
+                        help=f'Input directory containing WET files (default: {WET_DIR})')
 
     args = parser.parse_args()
 
     if args.stats:
         show_stats(args.db)
     else:
-        build_index(WET_DIR, args.db, max_workers=args.workers, limit=args.limit)
+        build_index(args.input_dir, args.db, max_workers=args.workers, limit=args.limit)
         show_stats(args.db)

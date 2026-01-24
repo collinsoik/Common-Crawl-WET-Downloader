@@ -2,8 +2,13 @@ progress.json
 download.log
 screen.log
 index_build.log
+indexing.log
 *.wet.gz
 *.db
 *.db-journal
+*.duckdb
+*.duckdb.wal
 __pycache__/
 .claude/
+staging/
+=1.0.0
