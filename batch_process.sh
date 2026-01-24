@@ -1,10 +1,32 @@
 #!/bin/bash
-set -e
+#
+# DEPRECATED: This script is superseded by scripts/batch_runner.sh
+#
+# The old script lacks process locking and can cause DuckDB lock contention
+# when run concurrently with other indexing processes.
+#
+echo "ERROR: This script is deprecated. Use scripts/batch_runner.sh instead."
+echo ""
+echo "The old script lacks process locking and can cause database conflicts."
+echo "DuckDB only allows one writer at a time - running multiple indexers"
+echo "will cause failures."
+echo ""
+echo "To run the new script:"
+echo "  ./scripts/batch_runner.sh              # Run in foreground"
+echo "  nohup ./scripts/batch_runner.sh &      # Run in background"
+echo ""
+exit 1
+
+# ===========================================================================
+# ORIGINAL SCRIPT BELOW (kept for reference, but will not execute)
+# ===========================================================================
+
+# Note: Not using set -e to allow recovery from transient NFS errors
 
 # Configuration (can be overridden via environment variables)
 NFS_WET_DIR="${NFS_WET_DIR:-/mnt/dev/common-crawl/CC-MAIN-2025-51/wet}"  # Source directory on NFS
-LOCAL_STAGING="${LOCAL_STAGING:-/root/Common_Crawl/staging}"  # Local staging area
-BATCH_SIZE="${BATCH_SIZE:-27000}"  # ~1.8TB worth of files (default)
+LOCAL_STAGING="${LOCAL_STAGING:-/mnt/ssd/staging}"  # Local staging area (SSD)
+BATCH_SIZE="${BATCH_SIZE:-20000}"  # ~1.5TB worth of files (fits on 1.66TB SSD with margin)
 DB_PATH="/root/Common_Crawl/wet_index.duckdb"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -65,12 +87,23 @@ while true; do
         break
     fi
 
-    echo "$(date): Copying ${#files[@]} files to local staging..."
+    echo "$(date): Copying ${#files[@]} files to local staging using rsync..."
     copy_start=$(date +%s)
 
-    for f in "${files[@]}"; do
-        cp "$NFS_WET_DIR/$f" "$LOCAL_STAGING/"
-    done
+    # Write file list to temp file for rsync
+    FILELIST=$(mktemp)
+    printf '%s\n' "${files[@]}" > "$FILELIST"
+
+    # Use rsync with --files-from for efficient batch transfer
+    # --progress shows overall progress, --partial allows resume
+    rsync -a --progress --partial --files-from="$FILELIST" "$NFS_WET_DIR/" "$LOCAL_STAGING/"
+    rsync_status=$?
+
+    rm -f "$FILELIST"
+
+    copied_count=$(ls "$LOCAL_STAGING"/*.warc.wet.gz 2>/dev/null | wc -l)
+    failed_count=$((${#files[@]} - copied_count))
+    echo "$(date): Copied $copied_count files ($failed_count failed, rsync exit: $rsync_status)"
 
     copy_end=$(date +%s)
     copy_duration=$((copy_end - copy_start))
@@ -79,7 +112,8 @@ while true; do
     echo "$(date): Processing batch locally..."
     process_start=$(date +%s)
 
-    python3 "$SCRIPT_DIR/build_index.py" --input-dir "$LOCAL_STAGING"
+    # Use Rust indexer for ~10x faster performance
+    "$SCRIPT_DIR/cc-indexer/target/release/cc-indexer" --input-dir "$LOCAL_STAGING" --db "$DB_PATH"
 
     process_end=$(date +%s)
     process_duration=$((process_end - process_start))
@@ -97,4 +131,4 @@ done
 
 echo "$(date): Complete!"
 echo "Final stats:"
-python3 "$SCRIPT_DIR/build_index.py" --stats
+"$SCRIPT_DIR/cc-indexer/target/release/cc-indexer" --stats --db "$DB_PATH"
