@@ -167,13 +167,24 @@ acquire_lock() {
         local existing_pid
         existing_pid=$(cat "$LOCK_FILE" 2>/dev/null)
 
-        if [[ -n "$existing_pid" ]] && kill -0 "$existing_pid" 2>/dev/null; then
+        # Handle empty PID (can happen if disk was full when lock was created)
+        if [[ -z "$existing_pid" ]]; then
+            log_warn "LOCK" "Empty lock file detected, removing stale lock"
+            rm -f "$LOCK_FILE"
+            exec {LOCK_FD}>&-
+            sleep 1
+            attempt=$((attempt + 1))
+            continue
+        fi
+
+        # Validate PID is numeric before checking
+        if [[ "$existing_pid" =~ ^[0-9]+$ ]] && kill -0 "$existing_pid" 2>/dev/null; then
             log_error "LOCK" "Another instance is running | pid=$existing_pid"
             exec {LOCK_FD}>&-
             return 1
         fi
 
-        # Stale lock - close FD and retry (flock will clear on close)
+        # Stale lock (invalid PID or dead process) - close FD and retry
         log_warn "LOCK" "Stale lock detected, retrying | old_pid=$existing_pid attempt=$((attempt+1))"
         exec {LOCK_FD}>&-
         sleep 1
@@ -300,8 +311,8 @@ kill_orphaned_indexers() {
 
     # Remove stale DuckDB WAL file if it exists and DB is not locked
     if [[ -f "${DB_PATH}.wal" ]]; then
-        # Only remove if no process has the DB open
-        if ! lsof "$DB_PATH" >/dev/null 2>&1; then
+        # Only remove if no process has either DB or WAL file open
+        if ! lsof "$DB_PATH" >/dev/null 2>&1 && ! lsof "${DB_PATH}.wal" >/dev/null 2>&1; then
             log_info "CLEANUP" "Removing stale WAL file"
             rm -f "${DB_PATH}.wal" 2>/dev/null || true
         fi
@@ -656,6 +667,21 @@ run_indexer() {
     # Kill any orphaned indexers before starting
     kill_orphaned_indexers
 
+    # Allow kernel to release file locks after process termination
+    sleep 2
+
+    # Wait for WAL file to be released (DuckDB may hold locks briefly after process exit)
+    local wait_count=0
+    while lsof "${DB_PATH}.wal" >/dev/null 2>&1 && [[ $wait_count -lt 30 ]]; do
+        log_info "INDEXER" "Waiting for WAL file lock to be released | attempt=$wait_count"
+        sleep 1
+        wait_count=$((wait_count + 1))
+    done
+
+    if [[ $wait_count -ge 30 ]]; then
+        log_warn "INDEXER" "WAL file still locked after 30s, proceeding anyway"
+    fi
+
     local file_count
     file_count=$(find "$LOCAL_STAGING" -name "*.warc.wet.gz" 2>/dev/null | wc -l)
 
@@ -696,7 +722,10 @@ run_indexer() {
     ) &
     monitor_pid=$!
 
-    "$INDEXER_BIN" \
+    # Run indexer with 4-hour timeout (14400 seconds) to prevent runaway processes
+    # --kill-after=60 sends SIGKILL if process doesn't exit within 60s of SIGTERM
+    timeout --signal=TERM --kill-after=60 14400 \
+        "$INDEXER_BIN" \
         --input-dir "$LOCAL_STAGING" \
         --db "$DB_PATH" \
         --workers "$INDEXER_WORKERS" \
@@ -706,6 +735,13 @@ run_indexer() {
         $verbose_flag
 
     local indexer_exit=$?
+
+    # Check if timeout killed the process (exit code 124 = timeout, 137 = killed)
+    if [[ $indexer_exit -eq 124 ]]; then
+        log_error "INDEXER" "Indexer timed out after 4 hours"
+    elif [[ $indexer_exit -eq 137 ]]; then
+        log_error "INDEXER" "Indexer was force-killed after timeout"
+    fi
 
     # Stop the disk space monitor
     kill "$monitor_pid" 2>/dev/null || true
@@ -889,6 +925,7 @@ main() {
         TOTAL_FILES_PROCESSED=$((TOTAL_FILES_PROCESSED + copied_count))
         local indexed_count
         indexed_count=$(get_indexed_count)
+        TOTAL_RECORDS_INDEXED=$indexed_count
 
         local batch_end
         batch_end=$(date +%s)
