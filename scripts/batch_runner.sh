@@ -35,7 +35,7 @@ LOG_DIR="${LOG_DIR:-$PROJECT_DIR/logs}"
 
 # Tuning
 MIN_FREE_SPACE_GB="${MIN_FREE_SPACE_GB:-100}"       # Reserve space on SSD
-MAX_BATCH_SIZE="${MAX_BATCH_SIZE:-20000}"           # Upper bound for batch
+MAX_BATCH_SIZE="${MAX_BATCH_SIZE:-5000}"            # Upper bound for batch (reduced for stability)
 MIN_BATCH_SIZE="${MIN_BATCH_SIZE:-100}"             # Lower bound for batch
 AVG_FILE_SIZE_MB="${AVG_FILE_SIZE_MB:-72}"          # Average WET file size
 INDEXER_WORKERS="${INDEXER_WORKERS:-16}"            # Parallel threads for cc-indexer
@@ -256,6 +256,55 @@ check_shutdown() {
         log_info "SHUTDOWN" "Graceful shutdown, saving state and exiting"
         save_state
         exit 0
+    fi
+}
+
+# ==============================================================================
+# ORPHAN PROCESS CLEANUP
+# ==============================================================================
+
+kill_orphaned_indexers() {
+    log_info "CLEANUP" "Checking for orphaned cc-indexer processes"
+
+    local pids
+    pids=$(pgrep -f "cc-indexer" 2>/dev/null || true)
+
+    if [[ -n "$pids" ]]; then
+        log_warn "CLEANUP" "Found orphaned cc-indexer processes: $pids"
+        for pid in $pids; do
+            log_info "CLEANUP" "Killing orphaned indexer | pid=$pid"
+            kill -TERM "$pid" 2>/dev/null || true
+        done
+
+        # Wait up to 30s for graceful shutdown
+        local waited=0
+        while [[ $waited -lt 30 ]]; do
+            pids=$(pgrep -f "cc-indexer" 2>/dev/null || true)
+            [[ -z "$pids" ]] && break
+            sleep 1
+            waited=$((waited + 1))
+        done
+
+        # Force kill if still running
+        pids=$(pgrep -f "cc-indexer" 2>/dev/null || true)
+        if [[ -n "$pids" ]]; then
+            log_warn "CLEANUP" "Force killing stubborn indexers: $pids"
+            kill -9 $pids 2>/dev/null || true
+            sleep 2
+        fi
+
+        log_info "CLEANUP" "Orphaned indexers terminated"
+    else
+        log_info "CLEANUP" "No orphaned indexers found"
+    fi
+
+    # Remove stale DuckDB WAL file if it exists and DB is not locked
+    if [[ -f "${DB_PATH}.wal" ]]; then
+        # Only remove if no process has the DB open
+        if ! lsof "$DB_PATH" >/dev/null 2>&1; then
+            log_info "CLEANUP" "Removing stale WAL file"
+            rm -f "${DB_PATH}.wal" 2>/dev/null || true
+        fi
     fi
 }
 
@@ -603,36 +652,9 @@ rsync_with_retry() {
 # INDEXER
 # ==============================================================================
 
-wait_for_indexer_lock() {
-    local max_wait="${INDEXER_LOCK_TIMEOUT:-3600}"  # Default 1 hour
-    local wait_interval=30
-    local waited=0
-
-    while [[ $waited -lt $max_wait ]]; do
-        # Check for other cc-indexer processes using our database
-        local other_pids
-        other_pids=$(pgrep -f "cc-indexer.*--db.*$DB_PATH" | grep -v $$ || true)
-
-        if [[ -z "$other_pids" ]]; then
-            return 0  # No other indexer running
-        fi
-
-        log_warn "INDEXER" "Another cc-indexer is running | pids=$other_pids waited=${waited}s"
-        sleep "$wait_interval"
-        waited=$((waited + wait_interval))
-        check_shutdown
-    done
-
-    log_error "INDEXER" "Timeout waiting for other indexer to complete"
-    return 1
-}
-
 run_indexer() {
-    # Wait for any other indexer to finish
-    if ! wait_for_indexer_lock; then
-        log_error "INDEXER" "Cannot acquire indexer lock, skipping batch"
-        return 1
-    fi
+    # Kill any orphaned indexers before starting
+    kill_orphaned_indexers
 
     local file_count
     file_count=$(find "$LOCAL_STAGING" -name "*.warc.wet.gz" 2>/dev/null | wc -l)
@@ -650,6 +672,30 @@ run_indexer() {
         verbose_flag="--verbose"
     fi
 
+    # Start disk space monitor in background
+    local monitor_pid
+    (
+        while true; do
+            sleep 60
+            local space_gb
+            space_gb=$(df -BG "$LOCAL_STAGING" | awk 'NR==2 {gsub(/G/,"",$4); print $4}')
+            if [[ "$space_gb" -lt "$MIN_FREE_SPACE_GB" ]]; then
+                log_error "MONITOR" "Disk space critical: ${space_gb}GB remaining - stopping indexer"
+                pkill -TERM -f "cc-indexer" 2>/dev/null || true
+                break
+            fi
+            # Also check database partition
+            local db_space_gb
+            db_space_gb=$(df -BG "$(dirname "$DB_PATH")" | awk 'NR==2 {gsub(/G/,"",$4); print $4}')
+            if [[ "$db_space_gb" -lt "$MIN_FREE_SPACE_GB" ]]; then
+                log_error "MONITOR" "DB partition space critical: ${db_space_gb}GB remaining - stopping indexer"
+                pkill -TERM -f "cc-indexer" 2>/dev/null || true
+                break
+            fi
+        done
+    ) &
+    monitor_pid=$!
+
     "$INDEXER_BIN" \
         --input-dir "$LOCAL_STAGING" \
         --db "$DB_PATH" \
@@ -660,6 +706,11 @@ run_indexer() {
         $verbose_flag
 
     local indexer_exit=$?
+
+    # Stop the disk space monitor
+    kill "$monitor_pid" 2>/dev/null || true
+    wait "$monitor_pid" 2>/dev/null || true
+
     local indexer_end
     indexer_end=$(date +%s)
     local duration=$((indexer_end - indexer_start))
@@ -730,6 +781,9 @@ main() {
         log_error "MAIN" "Failed to acquire lock, exiting"
         exit 1
     fi
+
+    # Clean up any orphaned indexer processes from previous runs
+    kill_orphaned_indexers
 
     # Load previous state
     load_state
